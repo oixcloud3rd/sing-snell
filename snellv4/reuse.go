@@ -124,7 +124,6 @@ func (s *reuseSession) DialConn(destination M.Socksaddr) (net.Conn, error) {
 	if state != reuse.StateActive {
 		return nil, E.New("snell: reuse session is busy")
 	}
-
 	return &reuseConn{Conn: s.Conn, session: s, destination: destination}, nil
 }
 
@@ -334,6 +333,7 @@ func (c *reuseConn) writeRequest(payload []byte) error {
 		c.session.writer = &writer{
 			upstream: c.session.Conn,
 			psk:      c.session.client.psk,
+			identity: c.session.client.identity,
 		}
 	}
 	_, err = c.session.writer.Write(request.Bytes())
@@ -357,6 +357,7 @@ func (c *reuseConn) writeRequestBuffer(buffer *buf.Buffer) error {
 		c.session.writer = &writer{
 			upstream: c.session.Conn,
 			psk:      c.session.client.psk,
+			identity: c.session.client.identity,
 		}
 	}
 	err = c.session.writer.WriteBuffer(buffer)
@@ -564,7 +565,7 @@ func (c *reuseConn) FrontHeadroom() int {
 		return c.writer.FrontHeadroom()
 	}
 	requestPayload := snell.Request{Command: snell.CommandConnectV2, ClientID: c.session.client.userKey, Destination: c.destination}
-	return requestPayload.Len() + snell.SaltLen + snell.HeaderCipherLen + maxInitialPaddingLen
+	return requestPayload.Len() + snell.SaltLen + identityWireHeaderLen(c.session.client.identity) + snell.HeaderCipherLen + maxInitialPaddingLen
 }
 
 func (c *reuseConn) RearHeadroom() int {

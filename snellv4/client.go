@@ -16,20 +16,23 @@ import (
 )
 
 type Client struct {
-	psk     []byte
-	userKey []byte
-	reuse   bool
-	obfs    snell.ObfsConfig
-	dialer  N.Dialer
-	server  M.Socksaddr
+	psk      []byte
+	userKey  []byte
+	identity []byte
+	reuse    bool
+	obfs     snell.ObfsConfig
+	dialer   N.Dialer
+	server   M.Socksaddr
 
 	pool      reuse.Pool[*reuseSession]
 	closeIdle atomic.Bool
 }
 
 type ClientOptions struct {
-	PSK      []byte
-	UserKey  []byte
+	PSK     []byte
+	UserKey []byte
+	// Identity writes a PSK-derived routing header after the initial salt.
+	Identity bool
 	Reuse    bool
 	ObfsMode snell.ObfsMode
 	ObfsHost string
@@ -57,6 +60,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 		obfs:    snell.ObfsConfig{Mode: options.ObfsMode, Host: options.ObfsHost, URI: options.ObfsURI},
 		dialer:  options.Dialer,
 		server:  options.Server,
+	}
+	if options.Identity {
+		client.identity = snell.IdentityHeaderFromPSK(options.PSK)
 	}
 	if options.Reuse {
 		client.pool.Init()
@@ -110,6 +116,7 @@ func (c *clientConn) writeRequest(payload []byte) error {
 	recordWriter := &writer{
 		upstream: c.Conn,
 		psk:      c.client.psk,
+		identity: c.client.identity,
 	}
 	_, err = recordWriter.Write(request.Bytes())
 	if err != nil {
@@ -130,6 +137,7 @@ func (c *clientConn) writeRequestBuffer(buffer *buf.Buffer) error {
 	recordWriter := &writer{
 		upstream: c.Conn,
 		psk:      c.client.psk,
+		identity: c.client.identity,
 	}
 	err = recordWriter.WriteBuffer(buffer)
 	if err != nil {
@@ -293,7 +301,7 @@ func (c *clientConn) FrontHeadroom() int {
 		return c.writer.FrontHeadroom()
 	}
 	requestPayload := snell.Request{Command: snell.CommandConnectV2, ClientID: c.client.userKey, Destination: c.destination}
-	return requestPayload.Len() + snell.SaltLen + snell.HeaderCipherLen + maxInitialPaddingLen
+	return requestPayload.Len() + snell.SaltLen + identityWireHeaderLen(c.client.identity) + snell.HeaderCipherLen + maxInitialPaddingLen
 }
 
 func (c *clientConn) RearHeadroom() int {

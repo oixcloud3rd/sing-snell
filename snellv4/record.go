@@ -28,6 +28,7 @@ const (
 	initialPaddingMin    = 0x100
 	initialPaddingSpan   = 0x100
 	maxInitialPaddingLen = initialPaddingMin + initialPaddingSpan - 1
+	identityWireMagic    = "DLSNID01"
 	// Surge 6.7.0 (11520): FUN_100012944 compares time(0) deltas against 0x1f.
 	framePayloadResetInterval = 31
 )
@@ -232,6 +233,7 @@ func (r *reader) Upstream() any {
 type writer struct {
 	upstream          io.Writer
 	psk               []byte
+	identity          []byte
 	cipher            cipher.AEAD
 	nonce             []byte
 	salt              []byte
@@ -240,6 +242,13 @@ type writer struct {
 	payloadLimit      int
 	lastWriteUnix     int64
 	access            sync.Mutex
+}
+
+func identityWireHeaderLen(identity []byte) int {
+	if len(identity) != snell.IdentityHeaderLength {
+		return 0
+	}
+	return len(identityWireMagic) + snell.IdentityHeaderLength
 }
 
 func (w *writer) initialize() error {
@@ -337,13 +346,22 @@ func (w *writer) makeSliceRecordLocked(payload []byte, paddingLen int) (*buf.Buf
 	if !w.saltSent {
 		saltLen = snell.SaltLen
 	}
+	identityLen := identityWireHeaderLen(w.identity)
+	if saltLen == 0 {
+		identityLen = 0
+	}
 	payloadCipherLen := 0
 	if len(payload) > 0 {
 		payloadCipherLen = len(payload) + snell.AEADTagLen
 	}
-	out := buf.NewSize(saltLen + snell.HeaderCipherLen + paddingLen + payloadCipherLen)
+	out := buf.NewSize(saltLen + identityLen + snell.HeaderCipherLen + paddingLen + payloadCipherLen)
 	if saltLen > 0 {
 		common.Must1(out.Write(w.salt))
+		if identityLen > 0 {
+			identityHeader := out.Extend(identityLen)
+			copy(identityHeader, identityWireMagic)
+			copy(identityHeader[len(identityWireMagic):], w.identity)
+		}
 		w.saltSent = true
 	}
 	header := out.Extend(snell.HeaderCipherLen)
@@ -413,13 +431,22 @@ func (w *writer) makeBufferRecordLocked(buffer *buf.Buffer, paddingLen int) (*bu
 	if !w.saltSent {
 		saltLen = snell.SaltLen
 	}
-	frontLen := saltLen + snell.HeaderCipherLen + paddingLen
+	identityLen := identityWireHeaderLen(w.identity)
+	if saltLen == 0 {
+		identityLen = 0
+	}
+	frontLen := saltLen + identityLen + snell.HeaderCipherLen + paddingLen
 	prefix := buffer.ExtendHeader(frontLen)
 	if saltLen > 0 {
 		copy(prefix[:saltLen], w.salt)
+		if identityLen > 0 {
+			copy(prefix[saltLen:saltLen+len(identityWireMagic)], identityWireMagic)
+			copy(prefix[saltLen+len(identityWireMagic):saltLen+identityLen], w.identity)
+		}
 		w.saltSent = true
 	}
-	header := prefix[saltLen : saltLen+snell.HeaderCipherLen]
+	headerOffset := saltLen + identityLen
+	header := prefix[headerOffset : headerOffset+snell.HeaderCipherLen]
 	header[0] = snell.HeaderVersion
 	header[1] = 0
 	header[2] = 0
@@ -433,7 +460,7 @@ func (w *writer) makeBufferRecordLocked(buffer *buf.Buffer, paddingLen int) (*bu
 		w.cipher.Seal(payloadCipher[:0], w.nonce, payloadCipher[:dataLen], nil)
 		snell.IncreaseNonce(w.nonce)
 		if paddingLen > 0 {
-			padding := prefix[saltLen+snell.HeaderCipherLen:]
+			padding := prefix[headerOffset+snell.HeaderCipherLen:]
 			payloadCipher = buffer.From(frontLen)
 			err = w.fillPadding(padding, payloadCipher)
 			if err != nil {
@@ -761,7 +788,7 @@ func (w *writer) WritePacketBuffer(buffer *buf.Buffer) error {
 	paddingLen := w.framePaddingLen(dataLen)
 	frontHeadroom := snell.HeaderCipherLen + paddingLen
 	if !w.saltSent {
-		frontHeadroom += snell.SaltLen
+		frontHeadroom += snell.SaltLen + identityWireHeaderLen(w.identity)
 	}
 	if buffer.Start() < frontHeadroom || buffer.FreeLen() < snell.AEADTagLen {
 		return w.writeSliceRecordLocked(buffer.Bytes(), paddingLen)
@@ -773,7 +800,7 @@ func (w *writer) FrontHeadroom() int {
 	if w.saltSent {
 		return snell.HeaderCipherLen
 	}
-	return snell.SaltLen + snell.HeaderCipherLen + maxInitialPaddingLen
+	return snell.SaltLen + identityWireHeaderLen(w.identity) + snell.HeaderCipherLen + maxInitialPaddingLen
 }
 
 func (w *writer) RearHeadroom() int {

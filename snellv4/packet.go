@@ -52,6 +52,7 @@ func (c *clientPacketConn) writeRequest() error {
 	recordWriter := &writer{
 		upstream: c.Conn,
 		psk:      c.client.psk,
+		identity: c.client.identity,
 	}
 	requestPayload := snell.Request{Command: snell.CommandUDP, ClientID: c.client.userKey}
 	request := buf.NewSize(requestPayload.Len())

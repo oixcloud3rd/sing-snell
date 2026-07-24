@@ -19,6 +19,8 @@ const (
 	MaxPayloadLen   = 0x3fff
 )
 
+const IdentityHeaderLength = 16
+
 const RequestVersion = 0x01
 
 const (

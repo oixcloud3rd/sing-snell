@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 
+	"github.com/metacubex/blake3"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -18,6 +19,12 @@ func NewAEAD(key []byte) (cipher.AEAD, error) {
 		return nil, err
 	}
 	return cipher.NewGCM(block)
+}
+
+// IdentityHeaderFromPSK derives the Snell v4 identity header from a pre-shared key.
+func IdentityHeaderFromPSK(psk []byte) []byte {
+	hash := blake3.Sum512(psk)
+	return append([]byte(nil), hash[:IdentityHeaderLength]...)
 }
 
 // Surge 6.7.0 (11520): FUN_100012944: nonce is u64le(counter) || 0x00000000.
