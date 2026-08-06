@@ -76,7 +76,7 @@ func TestPreconnectIdentityV2Reuse(t *testing.T) {
 	for index := range exporter {
 		exporter[index] = byte(index)
 	}
-	service, err := snellv5.NewService(snellv5.ServiceOptions{PSK: psk, Identity: snell.IdentityV2, Handler: preconnectHandler{}})
+	service, err := snellv5.NewService(snellv5.ServiceOptions{PSK: psk, Identity: true, Handler: preconnectHandler{}})
 	if err != nil {
 		t.Fatal(err)
 	}

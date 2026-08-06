@@ -133,16 +133,16 @@ func (c *saltReplayCache) CheckAndAdd(salt []byte) bool {
 }
 
 type Service struct {
-	psk             []byte
-	identityVersion snell.IdentityVersion
-	obfs            snell.ObfsConfig
-	handler         snell.Handler
-	saltCache       saltReplayCache
+	psk       []byte
+	identity  bool
+	obfs      snell.ObfsConfig
+	handler   snell.Handler
+	saltCache saltReplayCache
 }
 
 type ServiceOptions struct {
 	PSK      []byte
-	Identity snell.IdentityVersion
+	Identity bool
 	ObfsMode snell.ObfsMode
 	Handler  snell.Handler
 }
@@ -157,45 +157,39 @@ func NewService(options ServiceOptions) (*Service, error) {
 	default:
 		return nil, E.New("snell: unknown obfs mode: ", int(options.ObfsMode))
 	}
-	switch options.Identity {
-	case snell.IdentityDisabled, snell.IdentityV1, snell.IdentityV2:
-	default:
-		return nil, E.Extend(snell.ErrInvalidIdentity, options.Identity)
-	}
-	if options.Identity == snell.IdentityV2 && options.ObfsMode != snell.ObfsModeNone {
-		return nil, E.New("snell: identity v2 cannot be combined with obfs")
-	}
 	return &Service{
-		psk:             options.PSK,
-		identityVersion: options.Identity,
-		obfs:            snell.ObfsConfig{Mode: options.ObfsMode},
-		handler:         options.Handler,
+		psk:      options.PSK,
+		identity: options.Identity,
+		obfs:     snell.ObfsConfig{Mode: options.ObfsMode},
+		handler:  options.Handler,
 	}, nil
 }
 
 func (s *Service) verifyIdentity(conn net.Conn, salt []byte) error {
-	switch s.identityVersion {
-	case snell.IdentityDisabled:
+	if !s.identity {
 		return nil
-	case snell.IdentityV1:
-		header := make([]byte, len(snell.IdentityV1Magic)+snell.IdentityHeaderLength)
-		if _, err := io.ReadFull(conn, header); err != nil {
+	}
+	magic := make([]byte, len(snell.IdentityV1Magic))
+	if _, err := io.ReadFull(conn, magic); err != nil {
+		return err
+	}
+	switch string(magic) {
+	case snell.IdentityV1Magic:
+		identity := make([]byte, snell.IdentityHeaderLength)
+		if _, err := io.ReadFull(conn, identity); err != nil {
 			return err
 		}
-		if !hmac.Equal(header[:len(snell.IdentityV1Magic)], []byte(snell.IdentityV1Magic)) ||
-			!hmac.Equal(header[len(snell.IdentityV1Magic):], snell.IdentityHeaderFromPSK(s.psk)) {
+		if !hmac.Equal(identity, snell.IdentityHeaderFromPSK(s.psk)) {
 			return snell.ErrIdentityMismatch
 		}
 		return nil
-	case snell.IdentityV2:
-		header := make([]byte, len(snell.IdentityV2Magic)+snell.IdentityHeaderLength+snell.IdentityAuthTagLength)
+	case snell.IdentityV2Magic:
+		header := make([]byte, snell.IdentityHeaderLength+snell.IdentityAuthTagLength)
 		if _, err := io.ReadFull(conn, header); err != nil {
 			return err
 		}
-		magicEnd := len(snell.IdentityV2Magic)
-		identityEnd := magicEnd + snell.IdentityHeaderLength
-		if !hmac.Equal(header[:magicEnd], []byte(snell.IdentityV2Magic)) ||
-			!hmac.Equal(header[magicEnd:identityEnd], snell.IdentityV2HeaderFromPSK(s.psk)) {
+		identityEnd := snell.IdentityHeaderLength
+		if !hmac.Equal(header[:identityEnd], snell.IdentityV2HeaderFromPSK(s.psk)) {
 			return snell.ErrIdentityMismatch
 		}
 		exporter, err := snell.ExportIdentityKeyingMaterial(conn)
@@ -211,7 +205,7 @@ func (s *Service) verifyIdentity(conn net.Conn, salt []byte) error {
 		}
 		return nil
 	default:
-		return snell.ErrInvalidIdentity
+		return snell.ErrIdentityMismatch
 	}
 }
 

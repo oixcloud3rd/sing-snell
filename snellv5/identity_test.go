@@ -34,21 +34,22 @@ func TestVerifyIdentity(t *testing.T) {
 	}
 	tests := []struct {
 		name     string
-		version  snell.IdentityVersion
+		enabled  bool
 		header   []byte
 		exporter []byte
 		wantErr  error
 	}{
-		{name: "disabled", version: snell.IdentityDisabled},
-		{name: "v1", version: snell.IdentityV1, header: joinIdentityParts([]byte(snell.IdentityV1Magic), snell.IdentityHeaderFromPSK(psk))},
-		{name: "v1 mismatch", version: snell.IdentityV1, header: joinIdentityParts([]byte(snell.IdentityV1Magic), bytes.Repeat([]byte{1}, snell.IdentityHeaderLength)), wantErr: snell.ErrIdentityMismatch},
-		{name: "v2", version: snell.IdentityV2, header: joinIdentityParts([]byte(snell.IdentityV2Magic), snell.IdentityV2HeaderFromPSK(psk), v2Tag), exporter: exporter},
-		{name: "v2 tag mismatch", version: snell.IdentityV2, header: joinIdentityParts([]byte(snell.IdentityV2Magic), snell.IdentityV2HeaderFromPSK(psk), bytes.Repeat([]byte{1}, snell.IdentityAuthTagLength)), exporter: exporter, wantErr: snell.ErrIdentityMismatch},
-		{name: "v2 exporter unavailable", version: snell.IdentityV2, header: joinIdentityParts([]byte(snell.IdentityV2Magic), snell.IdentityV2HeaderFromPSK(psk), v2Tag), wantErr: snell.ErrIdentityExporter},
+		{name: "disabled"},
+		{name: "v1", enabled: true, header: joinIdentityParts([]byte(snell.IdentityV1Magic), snell.IdentityHeaderFromPSK(psk))},
+		{name: "v1 mismatch", enabled: true, header: joinIdentityParts([]byte(snell.IdentityV1Magic), bytes.Repeat([]byte{1}, snell.IdentityHeaderLength)), wantErr: snell.ErrIdentityMismatch},
+		{name: "v2", enabled: true, header: joinIdentityParts([]byte(snell.IdentityV2Magic), snell.IdentityV2HeaderFromPSK(psk), v2Tag), exporter: exporter},
+		{name: "v2 tag mismatch", enabled: true, header: joinIdentityParts([]byte(snell.IdentityV2Magic), snell.IdentityV2HeaderFromPSK(psk), bytes.Repeat([]byte{1}, snell.IdentityAuthTagLength)), exporter: exporter, wantErr: snell.ErrIdentityMismatch},
+		{name: "v2 exporter unavailable", enabled: true, header: joinIdentityParts([]byte(snell.IdentityV2Magic), snell.IdentityV2HeaderFromPSK(psk), v2Tag), wantErr: snell.ErrIdentityExporter},
+		{name: "unknown magic", enabled: true, header: joinIdentityParts([]byte("DLSNID03"), bytes.Repeat([]byte{1}, snell.IdentityHeaderLength)), wantErr: snell.ErrIdentityMismatch},
 	}
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
-			service := &Service{psk: psk, identityVersion: testCase.version}
+			service := &Service{psk: psk, identity: testCase.enabled}
 			serverConn, clientConn := net.Pipe()
 			defer serverConn.Close()
 			defer clientConn.Close()
