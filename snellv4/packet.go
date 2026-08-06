@@ -49,10 +49,13 @@ func (c *clientPacketConn) writeRequest() error {
 	if c.writer != nil {
 		return nil
 	}
-	recordWriter := &writer{
-		upstream: c.Conn,
-		psk:      c.client.psk,
-		identity: c.client.identity,
+	recordWriter := c.writer
+	if recordWriter == nil {
+		var err error
+		recordWriter, err = c.client.newWriter(c.Conn)
+		if err != nil {
+			return err
+		}
 	}
 	requestPayload := snell.Request{Command: snell.CommandUDP, ClientID: c.client.userKey}
 	request := buf.NewSize(requestPayload.Len())

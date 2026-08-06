@@ -2,6 +2,7 @@ package snellv5
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"encoding/binary"
 	"io"
@@ -132,14 +133,16 @@ func (c *saltReplayCache) CheckAndAdd(salt []byte) bool {
 }
 
 type Service struct {
-	psk       []byte
-	obfs      snell.ObfsConfig
-	handler   snell.Handler
-	saltCache saltReplayCache
+	psk             []byte
+	identityVersion snell.IdentityVersion
+	obfs            snell.ObfsConfig
+	handler         snell.Handler
+	saltCache       saltReplayCache
 }
 
 type ServiceOptions struct {
 	PSK      []byte
+	Identity snell.IdentityVersion
 	ObfsMode snell.ObfsMode
 	Handler  snell.Handler
 }
@@ -154,11 +157,62 @@ func NewService(options ServiceOptions) (*Service, error) {
 	default:
 		return nil, E.New("snell: unknown obfs mode: ", int(options.ObfsMode))
 	}
+	switch options.Identity {
+	case snell.IdentityDisabled, snell.IdentityV1, snell.IdentityV2:
+	default:
+		return nil, E.Extend(snell.ErrInvalidIdentity, options.Identity)
+	}
+	if options.Identity == snell.IdentityV2 && options.ObfsMode != snell.ObfsModeNone {
+		return nil, E.New("snell: identity v2 cannot be combined with obfs")
+	}
 	return &Service{
-		psk:     options.PSK,
-		obfs:    snell.ObfsConfig{Mode: options.ObfsMode},
-		handler: options.Handler,
+		psk:             options.PSK,
+		identityVersion: options.Identity,
+		obfs:            snell.ObfsConfig{Mode: options.ObfsMode},
+		handler:         options.Handler,
 	}, nil
+}
+
+func (s *Service) verifyIdentity(conn net.Conn, salt []byte) error {
+	switch s.identityVersion {
+	case snell.IdentityDisabled:
+		return nil
+	case snell.IdentityV1:
+		header := make([]byte, len(snell.IdentityV1Magic)+snell.IdentityHeaderLength)
+		if _, err := io.ReadFull(conn, header); err != nil {
+			return err
+		}
+		if !hmac.Equal(header[:len(snell.IdentityV1Magic)], []byte(snell.IdentityV1Magic)) ||
+			!hmac.Equal(header[len(snell.IdentityV1Magic):], snell.IdentityHeaderFromPSK(s.psk)) {
+			return snell.ErrIdentityMismatch
+		}
+		return nil
+	case snell.IdentityV2:
+		header := make([]byte, len(snell.IdentityV2Magic)+snell.IdentityHeaderLength+snell.IdentityAuthTagLength)
+		if _, err := io.ReadFull(conn, header); err != nil {
+			return err
+		}
+		magicEnd := len(snell.IdentityV2Magic)
+		identityEnd := magicEnd + snell.IdentityHeaderLength
+		if !hmac.Equal(header[:magicEnd], []byte(snell.IdentityV2Magic)) ||
+			!hmac.Equal(header[magicEnd:identityEnd], snell.IdentityV2HeaderFromPSK(s.psk)) {
+			return snell.ErrIdentityMismatch
+		}
+		exporter, err := snell.ExportIdentityKeyingMaterial(conn)
+		if err != nil {
+			return err
+		}
+		expectedTag, err := snell.IdentityV2AuthTag(s.psk, exporter, salt)
+		if err != nil {
+			return err
+		}
+		if !hmac.Equal(header[identityEnd:], expectedTag) {
+			return snell.ErrIdentityMismatch
+		}
+		return nil
+	default:
+		return snell.ErrInvalidIdentity
+	}
 }
 
 func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
@@ -268,6 +322,9 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, source M.Soc
 	if err != nil {
 		return err
 	}
+	if err = s.verifyIdentity(conn, salt); err != nil {
+		return err
+	}
 	key := snell.DeriveKey(s.psk, salt)
 	aead, err := snell.NewAEAD(key)
 	if err != nil {
@@ -307,13 +364,8 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, source M.Soc
 		record.Release()
 		return s.newPacketConnection(ctx, &serverPacketConn{Conn: conn, service: s, reader: r}, source, onClose)
 	case snell.CommandPing:
-		record.Release()
-		err = s.writePong(conn)
-		closeErr := conn.Close()
-		if err != nil {
-			return err
-		}
-		return closeErr
+		reuseSession := &serverReuseSession[struct{}]{Conn: conn, service: s, reader: r}
+		return reuseSession.Serve(ctx, source, onClose, record, request)
 	default:
 		record.Release()
 		return E.Extend(snell.ErrUnsupportedCommand, request.Command)
@@ -340,6 +392,9 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, sour
 	salt := make([]byte, snell.SaltLen)
 	_, err := io.ReadFull(conn, salt)
 	if err != nil {
+		return err
+	}
+	if err = s.verifyIdentity(conn, salt); err != nil {
 		return err
 	}
 	key := snell.DeriveKey(s.psk, salt)
@@ -391,13 +446,8 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, sour
 		record.Release()
 		return s.newPacketConnection(requestCtx, &serverPacketConn{Conn: conn, service: s.Service, reader: r}, source, onClose)
 	case snell.CommandPing:
-		record.Release()
-		err = s.writePong(conn)
-		closeErr := conn.Close()
-		if err != nil {
-			return err
-		}
-		return closeErr
+		reuseSession := &serverReuseSession[U]{Conn: conn, service: s.Service, multiService: s, reader: r}
+		return reuseSession.Serve(ctx, source, onClose, record, request)
 	default:
 		record.Release()
 		return E.Extend(snell.ErrUnsupportedCommand, request.Command)
@@ -652,24 +702,27 @@ func (c *serverConn) Upstream() any {
 	return c.Conn
 }
 
-func (s *Service) writePong(conn net.Conn) error {
+func (s *Service) writePong(conn net.Conn) (*writer, error) {
 	salt := make([]byte, snell.SaltLen)
 	_, err := io.ReadFull(rand.Reader, salt)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	key := snell.DeriveKey(s.psk, salt)
 	aead, err := snell.NewAEAD(key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	nonce := make([]byte, snell.NonceLen)
 	w, err := newWriter(conn, aead, nonce)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	pong := [1]byte{snell.ReplyPong}
-	return w.WriteFirst(salt, pong[:])
+	if err = w.WriteFirst(salt, pong[:]); err != nil {
+		return nil, err
+	}
+	return w, nil
 }
 
 var (

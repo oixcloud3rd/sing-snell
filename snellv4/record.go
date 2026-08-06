@@ -21,14 +21,16 @@ import (
 
 const (
 	// Surge 6.7.0 (11520): SNConnectorEngineAdapterV4::encryptData:outData: uses these v4 frame sizing constants.
-	maxPayload           = snell.MaxPayloadLen
-	frameSize            = 1460
-	firstRecordOverhead  = 55
-	resetRecordOverhead  = 39
-	initialPaddingMin    = 0x100
-	initialPaddingSpan   = 0x100
-	maxInitialPaddingLen = initialPaddingMin + initialPaddingSpan - 1
-	identityWireMagic    = "DLSNID01"
+	maxPayload              = snell.MaxPayloadLen
+	frameSize               = 1460
+	firstRecordOverhead     = 55
+	resetRecordOverhead     = 39
+	initialPaddingMin       = 0x100
+	initialPaddingSpan      = 0x100
+	maxInitialPaddingLen    = initialPaddingMin + initialPaddingSpan - 1
+	identityV1WireMagic     = snell.IdentityV1Magic
+	identityV2WireMagic     = snell.IdentityV2Magic
+	identityV2WireHeaderLen = len(identityV2WireMagic) + snell.IdentityHeaderLength + snell.IdentityAuthTagLength
 	// Surge 6.7.0 (11520): FUN_100012944 compares time(0) deltas against 0x1f.
 	framePayloadResetInterval = 31
 )
@@ -234,6 +236,7 @@ type writer struct {
 	upstream          io.Writer
 	psk               []byte
 	identity          []byte
+	identityExporter  []byte
 	cipher            cipher.AEAD
 	nonce             []byte
 	salt              []byte
@@ -244,11 +247,35 @@ type writer struct {
 	access            sync.Mutex
 }
 
-func identityWireHeaderLen(identity []byte) int {
+func identityWireHeaderLen(identity, exporter []byte) int {
+	if len(exporter) == snell.IdentityExporterLength {
+		return identityV2WireHeaderLen
+	}
 	if len(identity) != snell.IdentityHeaderLength {
 		return 0
 	}
-	return len(identityWireMagic) + snell.IdentityHeaderLength
+	return len(identityV1WireMagic) + snell.IdentityHeaderLength
+}
+
+func (w *writer) identityWireHeaderLen() int {
+	return identityWireHeaderLen(w.identity, w.identityExporter)
+}
+
+func (w *writer) writeIdentityHeader(header []byte) error {
+	if len(w.identityExporter) == snell.IdentityExporterLength {
+		identity := snell.IdentityV2HeaderFromPSK(w.psk)
+		tag, err := snell.IdentityV2AuthTag(w.psk, w.identityExporter, w.salt)
+		if err != nil {
+			return err
+		}
+		copy(header, identityV2WireMagic)
+		copy(header[len(identityV2WireMagic):], identity)
+		copy(header[len(identityV2WireMagic)+len(identity):], tag)
+		return nil
+	}
+	copy(header, identityV1WireMagic)
+	copy(header[len(identityV1WireMagic):], w.identity)
+	return nil
 }
 
 func (w *writer) initialize() error {
@@ -277,7 +304,7 @@ func (w *writer) initialize() error {
 
 func (w *writer) payloadLimitFor(nowUnix int64) int {
 	if !w.saltSent {
-		return frameSize - firstRecordOverhead - w.initialPaddingLen
+		return frameSize - firstRecordOverhead - w.identityWireHeaderLen() - w.initialPaddingLen
 	}
 	if w.lastWriteUnix != 0 && nowUnix-w.lastWriteUnix < framePayloadResetInterval {
 		if w.payloadLimit > 0 {
@@ -346,7 +373,7 @@ func (w *writer) makeSliceRecordLocked(payload []byte, paddingLen int) (*buf.Buf
 	if !w.saltSent {
 		saltLen = snell.SaltLen
 	}
-	identityLen := identityWireHeaderLen(w.identity)
+	identityLen := w.identityWireHeaderLen()
 	if saltLen == 0 {
 		identityLen = 0
 	}
@@ -359,8 +386,10 @@ func (w *writer) makeSliceRecordLocked(payload []byte, paddingLen int) (*buf.Buf
 		common.Must1(out.Write(w.salt))
 		if identityLen > 0 {
 			identityHeader := out.Extend(identityLen)
-			copy(identityHeader, identityWireMagic)
-			copy(identityHeader[len(identityWireMagic):], w.identity)
+			if err = w.writeIdentityHeader(identityHeader); err != nil {
+				out.Release()
+				return nil, err
+			}
 		}
 		w.saltSent = true
 	}
@@ -431,7 +460,7 @@ func (w *writer) makeBufferRecordLocked(buffer *buf.Buffer, paddingLen int) (*bu
 	if !w.saltSent {
 		saltLen = snell.SaltLen
 	}
-	identityLen := identityWireHeaderLen(w.identity)
+	identityLen := w.identityWireHeaderLen()
 	if saltLen == 0 {
 		identityLen = 0
 	}
@@ -440,8 +469,9 @@ func (w *writer) makeBufferRecordLocked(buffer *buf.Buffer, paddingLen int) (*bu
 	if saltLen > 0 {
 		copy(prefix[:saltLen], w.salt)
 		if identityLen > 0 {
-			copy(prefix[saltLen:saltLen+len(identityWireMagic)], identityWireMagic)
-			copy(prefix[saltLen+len(identityWireMagic):saltLen+identityLen], w.identity)
+			if err = w.writeIdentityHeader(prefix[saltLen : saltLen+identityLen]); err != nil {
+				return nil, err
+			}
 		}
 		w.saltSent = true
 	}
@@ -788,7 +818,7 @@ func (w *writer) WritePacketBuffer(buffer *buf.Buffer) error {
 	paddingLen := w.framePaddingLen(dataLen)
 	frontHeadroom := snell.HeaderCipherLen + paddingLen
 	if !w.saltSent {
-		frontHeadroom += snell.SaltLen + identityWireHeaderLen(w.identity)
+		frontHeadroom += snell.SaltLen + w.identityWireHeaderLen()
 	}
 	if buffer.Start() < frontHeadroom || buffer.FreeLen() < snell.AEADTagLen {
 		return w.writeSliceRecordLocked(buffer.Bytes(), paddingLen)
@@ -800,7 +830,7 @@ func (w *writer) FrontHeadroom() int {
 	if w.saltSent {
 		return snell.HeaderCipherLen
 	}
-	return snell.SaltLen + identityWireHeaderLen(w.identity) + snell.HeaderCipherLen + maxInitialPaddingLen
+	return snell.SaltLen + w.identityWireHeaderLen() + snell.HeaderCipherLen + maxInitialPaddingLen
 }
 
 func (w *writer) RearHeadroom() int {

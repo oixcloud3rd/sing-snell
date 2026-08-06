@@ -70,9 +70,54 @@ func (c *Client) reuseSession(ctx context.Context) (*reuseSession, error) {
 		conn.Close()
 		return nil, net.ErrClosed
 	}
-	session = c.newReuseSession(conn)
+	session, err = c.newReuseSession(conn)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
 	session.state.Store(uint32(reuse.StateActive))
 	return session, nil
+}
+
+func (c *Client) Preconnect(ctx context.Context, count int) error {
+	if count < 0 || count > reuse.PoolSize {
+		return E.New("snell: invalid preconnect count: ", count)
+	}
+	if count == 0 {
+		return nil
+	}
+	if !c.reuse {
+		return E.New("snell: preconnect requires reuse")
+	}
+	if c.dialer == nil {
+		return E.New("snell: missing dialer")
+	}
+	for index := 0; index < count; index++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		conn, err := c.dialer.DialContext(ctx, N.NetworkTCP, c.server)
+		if err != nil {
+			return E.Cause(err, "preconnect ", index+1)
+		}
+		if c.pool.IsClosed() {
+			conn.Close()
+			return net.ErrClosed
+		}
+		session, err := c.newReuseSession(conn)
+		if err == nil {
+			err = session.preconnect(ctx)
+		}
+		if err != nil {
+			conn.Close()
+			return E.Cause(err, "preconnect ", index+1)
+		}
+		session.state.Store(uint32(reuse.StateReady))
+		if !c.pool.MoveToPool(session, reuse.StateReady, false) {
+			return net.ErrClosed
+		}
+	}
+	return nil
 }
 
 func (c *Client) Reset() {
@@ -108,8 +153,54 @@ type reuseSession struct {
 	writer   *writer
 }
 
-func (c *Client) newReuseSession(conn net.Conn) *reuseSession {
-	return &reuseSession{Conn: c.obfs.ClientConn(conn), client: c}
+func (c *Client) newReuseSession(conn net.Conn) (*reuseSession, error) {
+	wrappedConn := c.obfs.ClientConn(conn)
+	recordWriter, err := c.newWriter(wrappedConn)
+	if err != nil {
+		return nil, err
+	}
+	return &reuseSession{Conn: wrappedConn, client: c, writer: recordWriter}, nil
+}
+
+func (s *reuseSession) preconnect(ctx context.Context) error {
+	if deadline, loaded := ctx.Deadline(); loaded {
+		if err := s.Conn.SetDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			s.Conn.Close()
+		case <-done:
+		}
+	}()
+	defer close(done)
+	requestPayload := snell.Request{Command: snell.CommandPing}
+	request := buf.NewSize(requestPayload.Len())
+	if err := requestPayload.Write(request); err != nil {
+		request.Release()
+		return err
+	}
+	_, err := s.writer.Write(request.Bytes())
+	request.Release()
+	if err != nil {
+		return E.Cause(err, "write ping")
+	}
+	s.reader = &reader{upstream: s.Conn, psk: s.client.psk}
+	record, err := s.reader.ReadRecord()
+	if err != nil {
+		return E.Cause(err, "read pong")
+	}
+	defer record.Release()
+	if record.Len() != 1 || record.Bytes()[0] != snell.ReplyPong {
+		return E.Extend(snell.ErrUnexpectedReply, record.Bytes())
+	}
+	if err := s.Conn.SetDeadline(time.Time{}); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *reuseSession) ReuseState() *atomic.Uint32 {
@@ -214,6 +305,17 @@ type reuseConn struct {
 func (c *reuseConn) readResponse() error {
 	if c.replyRead.Load() {
 		return nil
+	}
+	if c.writer == nil {
+		c.access.Lock()
+		if c.writer == nil {
+			err := c.writeRequest(nil)
+			if err != nil {
+				c.access.Unlock()
+				return err
+			}
+		}
+		c.access.Unlock()
 	}
 	if c.session.reader == nil {
 		c.session.reader = &reader{upstream: c.session.Conn, psk: c.session.client.psk}
@@ -330,10 +432,9 @@ func (c *reuseConn) writeRequest(payload []byte) error {
 	defer request.Release()
 
 	if c.session.writer == nil {
-		c.session.writer = &writer{
-			upstream: c.session.Conn,
-			psk:      c.session.client.psk,
-			identity: c.session.client.identity,
+		c.session.writer, err = c.session.client.newWriter(c.session.Conn)
+		if err != nil {
+			return err
 		}
 	}
 	_, err = c.session.writer.Write(request.Bytes())
@@ -354,10 +455,10 @@ func (c *reuseConn) writeRequestBuffer(buffer *buf.Buffer) error {
 		return err
 	}
 	if c.session.writer == nil {
-		c.session.writer = &writer{
-			upstream: c.session.Conn,
-			psk:      c.session.client.psk,
-			identity: c.session.client.identity,
+		c.session.writer, err = c.session.client.newWriter(c.session.Conn)
+		if err != nil {
+			buffer.Release()
+			return err
 		}
 	}
 	err = c.session.writer.WriteBuffer(buffer)
@@ -565,7 +666,7 @@ func (c *reuseConn) FrontHeadroom() int {
 		return c.writer.FrontHeadroom()
 	}
 	requestPayload := snell.Request{Command: snell.CommandConnectV2, ClientID: c.session.client.userKey, Destination: c.destination}
-	return requestPayload.Len() + snell.SaltLen + identityWireHeaderLen(c.session.client.identity) + snell.HeaderCipherLen + maxInitialPaddingLen
+	return requestPayload.Len() + snell.SaltLen + c.session.client.identityWireHeaderLen() + snell.HeaderCipherLen + maxInitialPaddingLen
 }
 
 func (c *reuseConn) RearHeadroom() int {

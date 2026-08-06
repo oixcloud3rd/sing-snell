@@ -76,7 +76,7 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 			record.Release()
 			pong := [1]byte{snell.ReplyPong}
 			if s.writer == nil {
-				err = s.service.writePong(s.Conn)
+				s.writer, err = s.service.writePong(s.Conn)
 			} else {
 				_, err = s.writer.Write(pong[:])
 			}
@@ -84,8 +84,21 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 				s.Conn.Close()
 				return err
 			}
-			s.Conn.Close()
-			return nil
+			record, err = s.reader.ReadRecord()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				s.Conn.Close()
+				return E.Cause(err, "read request")
+			}
+			request, err = s.service.readRequest(record)
+			if err != nil {
+				record.Release()
+				s.Conn.Close()
+				return E.Cause(err, "decode request")
+			}
+			continue
 		default:
 			record.Release()
 			s.Conn.Close()

@@ -19,7 +19,22 @@ const (
 	MaxPayloadLen   = 0x3fff
 )
 
-const IdentityHeaderLength = 16
+type IdentityVersion uint8
+
+const (
+	IdentityDisabled IdentityVersion = iota
+	IdentityV1
+	IdentityV2
+)
+
+const (
+	IdentityHeaderLength   = 16
+	IdentityAuthTagLength  = 16
+	IdentityExporterLength = 32
+	IdentityExporterLabel  = "EXPORTER-Dler-Snell-Identity-v2"
+	IdentityV1Magic        = "DLSNID01"
+	IdentityV2Magic        = "DLSNID02"
+)
 
 const RequestVersion = 0x01
 
@@ -52,6 +67,9 @@ var (
 	ErrNoUsers            = E.New("snell: no users")
 	ErrBadUserKey         = E.New("snell: bad user key")
 	ErrDuplicateUserKey   = E.New("snell: duplicate user key")
+	ErrInvalidIdentity    = E.New("snell: invalid identity version")
+	ErrIdentityMismatch   = E.New("snell: identity mismatch")
+	ErrIdentityExporter   = E.New("snell: TLS exporter is unavailable")
 )
 
 type Method interface {

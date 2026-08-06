@@ -16,13 +16,14 @@ import (
 )
 
 type Client struct {
-	psk      []byte
-	userKey  []byte
-	identity []byte
-	reuse    bool
-	obfs     snell.ObfsConfig
-	dialer   N.Dialer
-	server   M.Socksaddr
+	psk             []byte
+	userKey         []byte
+	identityVersion snell.IdentityVersion
+	identity        []byte
+	reuse           bool
+	obfs            snell.ObfsConfig
+	dialer          N.Dialer
+	server          M.Socksaddr
 
 	pool      reuse.Pool[*reuseSession]
 	closeIdle atomic.Bool
@@ -32,7 +33,7 @@ type ClientOptions struct {
 	PSK     []byte
 	UserKey []byte
 	// Identity writes a PSK-derived routing header after the initial salt.
-	Identity bool
+	Identity snell.IdentityVersion
 	Reuse    bool
 	ObfsMode snell.ObfsMode
 	ObfsHost string
@@ -53,15 +54,24 @@ func NewClient(options ClientOptions) (*Client, error) {
 	default:
 		return nil, E.New("snell: unknown obfs mode: ", int(options.ObfsMode))
 	}
-	client := &Client{
-		psk:     options.PSK,
-		userKey: options.UserKey,
-		reuse:   options.Reuse,
-		obfs:    snell.ObfsConfig{Mode: options.ObfsMode, Host: options.ObfsHost, URI: options.ObfsURI},
-		dialer:  options.Dialer,
-		server:  options.Server,
+	switch options.Identity {
+	case snell.IdentityDisabled, snell.IdentityV1, snell.IdentityV2:
+	default:
+		return nil, E.Extend(snell.ErrInvalidIdentity, options.Identity)
 	}
-	if options.Identity {
+	if options.Identity == snell.IdentityV2 && options.ObfsMode != snell.ObfsModeNone {
+		return nil, E.New("snell: identity v2 cannot be combined with obfs")
+	}
+	client := &Client{
+		psk:             options.PSK,
+		userKey:         options.UserKey,
+		identityVersion: options.Identity,
+		reuse:           options.Reuse,
+		obfs:            snell.ObfsConfig{Mode: options.ObfsMode, Host: options.ObfsHost, URI: options.ObfsURI},
+		dialer:          options.Dialer,
+		server:          options.Server,
+	}
+	if options.Identity == snell.IdentityV1 {
 		client.identity = snell.IdentityHeaderFromPSK(options.PSK)
 	}
 	if options.Reuse {
@@ -81,6 +91,29 @@ func (c *Client) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn 
 
 func (c *Client) DialPacketConn(conn net.Conn) (N.NetPacketConn, error) {
 	return bufio.NewNetPacketConn(&clientPacketConn{Conn: c.obfs.ClientConn(conn), client: c}), nil
+}
+
+func (c *Client) newWriter(conn net.Conn) (*writer, error) {
+	recordWriter := &writer{
+		upstream: conn,
+		psk:      c.psk,
+		identity: c.identity,
+	}
+	if c.identityVersion == snell.IdentityV2 {
+		exporter, err := snell.ExportIdentityKeyingMaterial(conn)
+		if err != nil {
+			return nil, err
+		}
+		recordWriter.identityExporter = exporter
+	}
+	return recordWriter, nil
+}
+
+func (c *Client) identityWireHeaderLen() int {
+	if c.identityVersion == snell.IdentityV2 {
+		return identityV2WireHeaderLen
+	}
+	return identityWireHeaderLen(c.identity, nil)
 }
 
 var _ snell.Method = (*Client)(nil)
@@ -113,10 +146,9 @@ func (c *clientConn) writeRequest(payload []byte) error {
 	}
 	defer request.Release()
 
-	recordWriter := &writer{
-		upstream: c.Conn,
-		psk:      c.client.psk,
-		identity: c.client.identity,
+	recordWriter, err := c.client.newWriter(c.Conn)
+	if err != nil {
+		return err
 	}
 	_, err = recordWriter.Write(request.Bytes())
 	if err != nil {
@@ -134,10 +166,10 @@ func (c *clientConn) writeRequestBuffer(buffer *buf.Buffer) error {
 		buffer.Release()
 		return err
 	}
-	recordWriter := &writer{
-		upstream: c.Conn,
-		psk:      c.client.psk,
-		identity: c.client.identity,
+	recordWriter, err := c.client.newWriter(c.Conn)
+	if err != nil {
+		buffer.Release()
+		return err
 	}
 	err = recordWriter.WriteBuffer(buffer)
 	if err != nil {
@@ -301,7 +333,7 @@ func (c *clientConn) FrontHeadroom() int {
 		return c.writer.FrontHeadroom()
 	}
 	requestPayload := snell.Request{Command: snell.CommandConnectV2, ClientID: c.client.userKey, Destination: c.destination}
-	return requestPayload.Len() + snell.SaltLen + identityWireHeaderLen(c.client.identity) + snell.HeaderCipherLen + maxInitialPaddingLen
+	return requestPayload.Len() + snell.SaltLen + c.client.identityWireHeaderLen() + snell.HeaderCipherLen + maxInitialPaddingLen
 }
 
 func (c *clientConn) RearHeadroom() int {

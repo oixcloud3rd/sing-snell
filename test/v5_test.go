@@ -529,10 +529,11 @@ func TestV5UDP(t *testing.T) {
 	require.True(t, bytes.Equal(message, received[:n]))
 }
 
-func TestV5PingReplyClosesConnection(t *testing.T) {
+func TestV5PingReplyLifecycle(t *testing.T) {
 	for _, testCase := range []struct {
-		name string
-		run  func(*testing.T) string
+		name      string
+		run       func(*testing.T) string
+		keepAlive bool
 	}{
 		{
 			name: "official-v5.0.1",
@@ -543,7 +544,8 @@ func TestV5PingReplyClosesConnection(t *testing.T) {
 			},
 		},
 		{
-			name: "local-v5",
+			name:      "local-v5",
+			keepAlive: true,
 			run: func(t *testing.T) string {
 				service, err := snellv5.NewService(snellv5.ServiceOptions{
 					PSK:     []byte(testPSK),
@@ -554,7 +556,8 @@ func TestV5PingReplyClosesConnection(t *testing.T) {
 			},
 		},
 		{
-			name: "local-v5-multi-without-user",
+			name:      "local-v5-multi-without-user",
+			keepAlive: true,
 			run: func(t *testing.T) string {
 				service, err := snellv5.NewMultiService[int](snellv5.ServiceOptions{
 					PSK:     []byte(testPSK),
@@ -580,9 +583,16 @@ func TestV5PingReplyClosesConnection(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []byte{snell.ReplyPong}, reply)
 
-			_, err = rawConn.ReadRecord(t)
-			require.Error(t, err)
-			require.False(t, errors.Is(err, errV5RawZeroChunk), "ping closes the connection instead of writing a Snell zero chunk")
+			if testCase.keepAlive {
+				rawConn.WriteRecord(t, []byte{snell.RequestVersion, snell.CommandPing, 0})
+				reply, err = rawConn.ReadRecord(t)
+				require.NoError(t, err)
+				require.Equal(t, []byte{snell.ReplyPong}, reply)
+			} else {
+				_, err = rawConn.ReadRecord(t)
+				require.Error(t, err)
+				require.False(t, errors.Is(err, errV5RawZeroChunk), "ping closes the connection instead of writing a Snell zero chunk")
+			}
 		})
 	}
 }

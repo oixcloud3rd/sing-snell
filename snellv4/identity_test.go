@@ -13,7 +13,7 @@ func TestClientIdentity(t *testing.T) {
 	t.Parallel()
 
 	psk := []byte("identity-test-psk")
-	client, err := NewClient(ClientOptions{PSK: psk, Identity: true})
+	client, err := NewClient(ClientOptions{PSK: psk, Identity: snell.IdentityV1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestIdentityOnlyOnFirstRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Release()
-	if extra := first.Len() - second.Len(); extra != snell.SaltLen+len(identityWireMagic)+snell.IdentityHeaderLength {
+	if extra := first.Len() - second.Len(); extra != snell.SaltLen+len(identityV1WireMagic)+snell.IdentityHeaderLength {
 		t.Fatalf("unexpected first-record prefix length: %d", extra)
 	}
 }
@@ -65,7 +65,7 @@ func testIdentityRecordPrefix(t *testing.T, bufferPath bool) {
 	var record *buf.Buffer
 	var err error
 	if bufferPath {
-		frontHeadroom := snell.SaltLen + identityWireHeaderLen(identity) + snell.HeaderCipherLen
+		frontHeadroom := snell.SaltLen + identityWireHeaderLen(identity, nil) + snell.HeaderCipherLen
 		buffer := buf.NewSize(frontHeadroom + len(payload) + snell.AEADTagLen)
 		buffer.Resize(frontHeadroom, 0)
 		_, err = buffer.Write(payload)
@@ -82,9 +82,9 @@ func testIdentityRecordPrefix(t *testing.T, bufferPath bool) {
 
 	wire := record.Bytes()
 	magicStart := snell.SaltLen
-	identityStart := magicStart + len(identityWireMagic)
+	identityStart := magicStart + len(identityV1WireMagic)
 	headerStart := identityStart + snell.IdentityHeaderLength
-	if got := string(wire[magicStart:identityStart]); got != identityWireMagic {
+	if got := string(wire[magicStart:identityStart]); got != identityV1WireMagic {
 		t.Fatalf("unexpected identity magic: %q", got)
 	}
 	if got := wire[identityStart:headerStart]; !bytes.Equal(got, identity) {
